@@ -1,265 +1,253 @@
+"""Shortest S-to-E distances for a batch of mazes, tuned for CPython 3.13.
+
+Strategy, in the order a maze meets it:
+
+* Degenerate shapes first.  A one-row or one-column maze is a straight
+  line, a wall-free rectangle is its Manhattan distance, and neighbours
+  are one step apart by definition -- none of these needs a search.
+* A short outward probe from the exit on large grids.  An exit sealed
+  inside a small pocket is exposed after a few expansions, sparing a
+  walk over the start's entire region just to learn there is no path.
+* Bitset BFS as the workhorse.  The grid is packed into a single int,
+  one bit per byte of the input block; the newline ending each row
+  packs to a zero bit, which doubles as a wall column, so horizontal
+  shifts can never leak into the neighbouring row.  Expanding a whole
+  BFS level is then four shifts, three ORs and one AND on big ints,
+  all executed in C.  Levels run in chunks of 32 and the exit is only
+  tested against the cells a chunk newly claimed; the chunk that
+  claims it is replayed level by level to recover the exact depth.
+  Unvisited open cells are maintained by XOR-ing each new frontier
+  out of the pool, valid because a frontier is always a subset of it.
+* A bidirectional cell-by-cell BFS as the escape hatch.  Bitset levels
+  cost the same however thin the frontier is, so on serpentine
+  corridors and perfect mazes -- thousands of levels, a handful of
+  cells per level -- paying per visited cell is far cheaper.  When the
+  frontier is still narrow and slow-growing at depth 64 (or very
+  narrow at a later 128-level checkpoint), the bitset search is
+  abandoned and the maze is re-solved cell by cell, always expanding
+  the smaller side but with a bias toward the start, so a wall that
+  splits the grid does not force exploring both halves.
+"""
+
 import os
 
-# Maze shortest path, tuned for least CPU in pure Python 3.13.
-#
-# Two engines, chosen per maze while the search is running:
-#
-# 1. Bitset BFS (the default).  The whole grid becomes one Python int,
-#    one bit per cell, with the newline at each row end kept as a zero
-#    bit so it acts as a wall column and moves can never wrap from one
-#    row to the next.  One BFS level is then a handful of big-int
-#    shifts/ORs executed in C:
-#        frontier = ((f << 1) | (f >> 1) | (f << stride) | (f >> stride)) & avail
-#    `avail` is the set of open cells not yet visited; because the new
-#    frontier is always a subset of it, `avail ^= frontier` removes the
-#    level just reached, which is cheaper than masking with ~visited.
-#    The exit test is done once per chunk of 32 levels against the
-#    cells visited in that chunk (avail_before ^ avail_after); only
-#    the final chunk is replayed level by level to pin the exact
-#    distance.  That saves one big-int AND on every level.
-#
-# 2. Bidirectional cell BFS (the escape hatch).  Bitset BFS costs the
-#    same per level however narrow the frontier is, so a long
-#    serpentine corridor or a perfect maze -- thousands of levels,
-#    a frontier a few cells wide -- is far cheaper cell by cell,
-#    where the cost is proportional to cells actually visited.
-#    After 32 and 64 bitset levels we look at the frontier width:
-#    if it is narrow for the grid size and not growing fast, we
-#    abandon the bitset and restart with the cell search.  The cell
-#    search expands the smaller frontier (biased toward the start
-#    side, so a wall splitting the grid in two does not make it
-#    explore both halves), which also makes an exit shut in a small
-#    room die almost immediately.
-#
-# Before the main search, large mazes get a short probe outward from
-# the exit: if the exit's region is small and enclosed, the probe
-# frontier dies within a few levels and the answer is -1 without
-# exploring the start's whole region.  The probe stops as soon as
-# its frontier grows wide, so on an open grid it wastes only a
-# handful of levels.
-#
-# Special cases handled directly: a grid with no walls at all is the
-# Manhattan distance, and a single row or column is a straight line
-# that either contains a wall or does not.
-
-_TABLE = bytes.maketrans(b"#.\nSE", b"01011")
-_NL_TABLE = bytes.maketrans(b"\n", b"#")
+# '#' and '\n' become 0 (blocked); '.', 'S' and 'E' become 1 (open).
+_PACK_TABLE = bytes.maketrans(b"#.\nSE", b"01011")
+# For the cell search the newline column is simply another wall.
+_WALL_TABLE = bytes.maketrans(b"\n", b"#")
 
 
-def _cell_solve(block, stride, start, exit_):
-    """Bidirectional BFS over individual cells.
+def _expand(frontier, unvisited, stride):
+    """One BFS level: every unvisited cell touching ``frontier``."""
+    return (
+        (frontier << 1)
+        | (frontier >> 1)
+        | (frontier << stride)
+        | (frontier >> stride)
+    ) & unvisited
 
-    The grid is padded with a wall row above and below; the newline
-    column (translated to '#') walls off the left and right, so no
-    neighbour index ever needs a bounds check.  Visited cells are
-    marked in the grid copy itself: 1 for the start side, 2 for the
-    exit side, '#' for walls, '.' for open and unvisited.
 
-    Correctness of stopping at the first meeting, even though the
-    two sides expand unevenly: before an expansion, if the shortest
-    path were at most da + db, some cell on it would already be
-    visited from both sides and the meeting would have been seen.
-    So the shortest path is more than da + db; a meeting during the
-    expansion shows a path of at most da + db + 1, hence exactly
-    da + db + 1.
+
+def _cell_distance(block, stride, start, goal):
+    """Bidirectional BFS visiting one cell at a time.
+
+    A wall row is padded above and below the grid and the newline
+    column becomes wall, so every neighbour index is in range and no
+    bounds check is ever needed.  Ownership is written into the grid
+    copy itself: byte 1 for cells claimed from the start, byte 2 for
+    cells claimed from the goal, '#' for walls, '.' still unclaimed.
+
+    Stopping at the first meeting is exact even though the sides take
+    uneven numbers of steps: had a path of length at most
+    depth_start + depth_goal existed, one of its cells would already
+    be claimed from both sides and the meeting would have surfaced
+    earlier, while a meeting during this expansion exhibits a path of
+    length depth_start + depth_goal + 1.
     """
-    grid = bytearray(b"#" * stride + block.translate(_NL_TABLE) + b"#" * stride)
+    field = bytearray(
+        b"#" * stride + block.translate(_WALL_TABLE) + b"#" * stride
+    )
     start += stride
-    exit_ += stride
-    grid[start] = 1
-    grid[exit_] = 2
-    front_a = [start]
-    front_b = [exit_]
-    depth_a = 0
-    depth_b = 0
-    while front_a and front_b:
-        # Expand the exit side only when its frontier is much the
-        # smaller one; otherwise expand the start side.
-        if len(front_b) * 4 < len(front_a):
-            frontier, other, mark = front_b, 1, 2
-            expanding_b = True
-        else:
-            frontier, other, mark = front_a, 2, 1
-            expanding_b = False
-        nxt = []
-        append = nxt.append
-        g = grid
-        for pos in frontier:
-            nb = pos - 1
-            v = g[nb]
-            if v == 46:  # '.'
-                g[nb] = mark
-                append(nb)
-            elif v == other:
-                return depth_a + depth_b + 1
-            nb = pos + 1
-            v = g[nb]
-            if v == 46:
-                g[nb] = mark
-                append(nb)
-            elif v == other:
-                return depth_a + depth_b + 1
+    goal += stride
+    field[start] = 1
+    field[goal] = 2
+    frontiers = [[start], [goal]]
+    depths = [0, 0]
+    while frontiers[0] and frontiers[1]:
+        # Grow the goal side only when it is much the smaller frontier;
+        # otherwise keep pushing from the start.
+        side = 1 if len(frontiers[1]) * 4 < len(frontiers[0]) else 0
+        mine = side + 1
+        theirs = 2 - side
+        upcoming = []
+        push = upcoming.append
+        total = depths[0] + depths[1] + 1
+        for pos in frontiers[side]:
             nb = pos - stride
-            v = g[nb]
-            if v == 46:
-                g[nb] = mark
-                append(nb)
-            elif v == other:
-                return depth_a + depth_b + 1
+            cell = field[nb]
+            if cell == 46:  # '.'
+                field[nb] = mine
+                push(nb)
+            elif cell == theirs:
+                return total
             nb = pos + stride
-            v = g[nb]
-            if v == 46:
-                g[nb] = mark
-                append(nb)
-            elif v == other:
-                return depth_a + depth_b + 1
-        if expanding_b:
-            front_b = nxt
-            depth_b += 1
-        else:
-            front_a = nxt
-            depth_a += 1
+            cell = field[nb]
+            if cell == 46:
+                field[nb] = mine
+                push(nb)
+            elif cell == theirs:
+                return total
+            nb = pos - 1
+            cell = field[nb]
+            if cell == 46:
+                field[nb] = mine
+                push(nb)
+            elif cell == theirs:
+                return total
+            nb = pos + 1
+            cell = field[nb]
+            if cell == 46:
+                field[nb] = mine
+                push(nb)
+            elif cell == theirs:
+                return total
+        frontiers[side] = upcoming
+        depths[side] += 1
     return -1
 
 
-def _solve(block):
-    if block.endswith(b"\n"):
-        block = block[:-1]
-    n = len(block)
-    nl = block.find(10)
-    if nl < 0:
-        width = n
-        stride = n + 1
-        rows = 1
-    else:
-        width = nl
-        stride = nl + 1
-        rows = (n + 1) // stride
-    start = block.find(83)  # 'S'
-    exit_ = block.find(69)  # 'E'
+def _probe_from_goal(open_cells, stride, start_bit, goal_bit):
+    """Scout outward from the goal for at most 24 bitset levels.
 
-    if rows == 1 or width == 1:
-        # A straight line: blocked iff a wall lies between S and E.
-        lo, hi = (start, exit_) if start < exit_ else (exit_, start)
-        step = 1 if rows == 1 else stride
-        if block[lo:hi:step].count(35):  # '#'
-            return -1
-        return (hi - lo) // step
-
-    if not block.count(35):
-        # No walls: shortest path is the Manhattan distance.
-        sr, sc = divmod(start, stride)
-        er, ec = divmod(exit_, stride)
-        return abs(sr - er) + abs(sc - ec)
-
-    # Bitset representation: first character is the most significant
-    # bit, so cell i is bit (n - 1 - i).  Neighbours are +-1 and
-    # +-stride in index, hence the same shifts on the frontier.
-    open_cells = int(block.translate(_TABLE), 2)
-    start_bit = 1 << (n - 1 - start)
-    exit_bit = 1 << (n - 1 - exit_)
-
-    if n >= 10000:
-        # Probe outward from the exit, in chunks of 8 levels, while
-        # its frontier stays narrow.  Death means no path; reaching
-        # the start gives the exact distance by replaying the chunk.
-        frontier = exit_bit
-        avail = open_cells ^ frontier
-        depth = 0
-        for _ in range(3):
-            saved_frontier, saved_avail, saved_depth = frontier, avail, depth
-            for _ in range(8):
-                if not frontier:
-                    break
-                depth += 1
-                frontier = (
-                    (frontier << 1)
-                    | (frontier >> 1)
-                    | (frontier << stride)
-                    | (frontier >> stride)
-                ) & avail
-                avail ^= frontier
-            if (saved_avail ^ avail) & start_bit:
-                frontier, avail, depth = saved_frontier, saved_avail, saved_depth
-                while True:
-                    depth += 1
-                    frontier = (
-                        (frontier << 1)
-                        | (frontier >> 1)
-                        | (frontier << stride)
-                        | (frontier >> stride)
-                    ) & avail
-                    if frontier & start_bit:
-                        return depth
-                    avail ^= frontier
-            if not frontier:
-                return -1
-            if frontier.bit_count() > 96:
-                break
-
-    frontier = start_bit
-    avail = open_cells ^ frontier
+    Returns the exact distance if the scout reaches the start, -1 if
+    its frontier dies out (the goal is sealed in, so no path exists),
+    or None when the frontier grows wide and the main search should
+    simply take over -- the few levels spent are then the only waste.
+    """
+    frontier = goal_bit
+    unvisited = open_cells ^ frontier
     depth = 0
-    width_at_32 = 0
-    while frontier:
-        saved_frontier, saved_avail, saved_depth = frontier, avail, depth
-        for _ in range(32):
+    expand = _expand  # local binding: one global lookup saved per level
+    for _chunk in range(3):
+        checkpoint = (frontier, unvisited, depth)
+        for _level in range(8):
             if not frontier:
                 break
             depth += 1
-            frontier = (
-                (frontier << 1)
-                | (frontier >> 1)
-                | (frontier << stride)
-                | (frontier >> stride)
-            ) & avail
-            avail ^= frontier
-        if (saved_avail ^ avail) & exit_bit:
-            # The exit was reached inside this chunk; replay it to
-            # find the exact level.
-            frontier, avail, depth = saved_frontier, saved_avail, saved_depth
+            frontier = expand(frontier, unvisited, stride)
+            unvisited ^= frontier
+        if (checkpoint[1] ^ unvisited) & start_bit:
+            # Reached inside this chunk: replay it for the exact depth.
+            frontier, unvisited, depth = checkpoint
             while True:
                 depth += 1
-                frontier = (
-                    (frontier << 1)
-                    | (frontier >> 1)
-                    | (frontier << stride)
-                    | (frontier >> stride)
-                ) & avail
-                if frontier & exit_bit:
+                frontier = expand(frontier, unvisited, stride)
+                if frontier & start_bit:
                     return depth
-                avail ^= frontier
+                unvisited ^= frontier
+        if not frontier:
+            return -1
+        if frontier.bit_count() > 96:
+            break
+    return None
+
+
+def _bitset_distance(block, size, stride, start, goal, open_cells):
+    """Chunked bitset BFS from the start, with the narrow escape hatch."""
+    # The first byte is the most significant bit, so byte i of the
+    # block is bit (size - 1 - i); index neighbours +-1 and +-stride
+    # are therefore the same shifts on a frontier.
+    start_bit = 1 << (size - 1 - start)
+    goal_bit = 1 << (size - 1 - goal)
+    if size >= 10000:
+        verdict = _probe_from_goal(open_cells, stride, start_bit, goal_bit)
+        if verdict is not None:
+            return verdict
+    frontier = start_bit
+    unvisited = open_cells ^ frontier
+    depth = 0
+    width_at_32 = 0
+    expand = _expand
+    while frontier:
+        checkpoint = (frontier, unvisited, depth)
+        for _level in range(32):
+            if not frontier:
+                break
+            depth += 1
+            frontier = expand(frontier, unvisited, stride)
+            unvisited ^= frontier
+        if (checkpoint[1] ^ unvisited) & goal_bit:
+            frontier, unvisited, depth = checkpoint
+            while True:
+                depth += 1
+                frontier = expand(frontier, unvisited, stride)
+                if frontier & goal_bit:
+                    return depth
+                unvisited ^= frontier
         if not frontier:
             break
-        # Frontier-width checks: a narrow, slow-growing frontier on
-        # a large grid means many expensive bitset levels ahead and
-        # few cells visited per level -- the cell search wins there.
+        # Width checkpoints: a thin, slow-growing frontier on a big
+        # grid promises many expensive bitset levels visiting few
+        # cells each, which is exactly where the cell search wins.
         if depth == 32:
             width_at_32 = frontier.bit_count()
         elif depth == 64:
             width_now = frontier.bit_count()
-            if width_now * 3000 < n and width_now < 2 * width_at_32 + 8:
-                return _cell_solve(block, stride, start, exit_)
-        elif depth % 128 == 0:
-            if frontier.bit_count() * 6000 < n:
-                return _cell_solve(block, stride, start, exit_)
+            if width_now * 3000 < size and width_now < 2 * width_at_32 + 8:
+                return _cell_distance(block, stride, start, goal)
+        elif depth % 128 == 0 and frontier.bit_count() * 6000 < size:
+            return _cell_distance(block, stride, start, goal)
     return -1
 
 
+def _distance(block):
+    """Shortest-path length for one maze block, or -1 if unreachable."""
+    if block.endswith(b"\n"):
+        block = block[:-1]
+    size = len(block)
+    first_newline = block.find(10)
+    if first_newline < 0:
+        width, stride, rows = size, size + 1, 1
+    else:
+        width = first_newline
+        stride = first_newline + 1
+        rows = (size + 1) // stride
+    start = block.find(83)  # 'S'
+    goal = block.find(69)  # 'E'
+
+    if rows == 1 or width == 1:
+        # A straight line, blocked exactly when a wall sits between
+        # the two markers along it.
+        near, far = (start, goal) if start < goal else (goal, start)
+        step = 1 if rows == 1 else stride
+        if block[near:far:step].count(35):  # '#'
+            return -1
+        return (far - near) // step
+
+    start_row, start_col = divmod(start, stride)
+    goal_row, goal_col = divmod(goal, stride)
+    manhattan = abs(start_row - goal_row) + abs(start_col - goal_col)
+    if manhattan == 1:
+        return 1
+    if not block.count(35):
+        return manhattan
+
+    open_cells = int(block.translate(_PACK_TABLE), 2)
+    return _bitset_distance(block, size, stride, start, goal, open_cells)
+
+
 def main():
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    name = ""
-    for entry in os.listdir(input_dir):
-        if entry.endswith(".in"):
-            name = entry
-            break
-    with open(os.path.join(input_dir, name), "rb") as handle:
-        data = handle.read()
-    answers = [str(_solve(block)) for block in data.split(b"\n\n") if block.strip()]
-    os.makedirs(output_dir, exist_ok=True)
-    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    with open(os.path.join(output_dir, out_name), "w") as handle:
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    names = sorted(name for name in os.listdir(in_dir) if name.endswith(".in"))
+    name = names[0]
+    with open(os.path.join(in_dir, name), "rb") as handle:
+        payload = handle.read()
+    answers = [
+        str(_distance(part)) for part in payload.split(b"\n\n") if part.strip()
+    ]
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as handle:
         handle.write("\n".join(answers) + "\n")
 
 
